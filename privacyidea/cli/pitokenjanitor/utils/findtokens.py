@@ -50,7 +50,7 @@ from privacyidea.lib.container import find_container_for_token, add_multiple_tok
 from privacyidea.lib.error import ResolverError
 from privacyidea.lib.importotp import export_pskc
 from privacyidea.lib.token import (unassign_token, remove_token, get_tokens_paginated_generator, export_tokens,
-                                   get_orphaned_serials)
+                                   get_orphaned_serials, create_export_bundle)
 from privacyidea.lib.tokenclass import TokenClass
 from privacyidea.lib.utils import parse_legacy_time, parse_timedelta
 from privacyidea.models import Token, TokenContainer
@@ -622,7 +622,8 @@ def export(ctx, export_format, b32, file, user):
             result = export_tokens(token_list, export_user=user)
             exported_tokens.extend(result.successful_tokens)
             failed_exports.extend(result.failed_tokens)
-        list_of_exported_tokens = json.dumps(exported_tokens, default=repr, indent=2)
+        bundle = create_export_bundle(exported_tokens, failed_tokens=failed_exports)
+        list_of_exported_tokens = json.dumps(bundle, default=repr, indent=2)
         f = Fernet(key)
         file.write(f.encrypt(list_of_exported_tokens.encode()).decode())
         # Only the export goes to stdout, so that it can be redirected to a file and imported from there

@@ -54,6 +54,7 @@
 # License along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #
 
+import json
 import logging
 
 from flask import (Blueprint, request, g, current_app)
@@ -121,9 +122,12 @@ from ..lib.token import (init_token, get_tokens_paginate, assign_token,
                          set_hashlib, set_max_failcount, set_realms,
                          copy_token_user, copy_token_pin, lost_token,
                          get_serial_by_otp, get_tokens,
+                         get_tokens_paginated_generator,
                          set_validity_period_end, set_validity_period_start, add_tokeninfo,
                          delete_tokeninfo, import_token, set_token_type_info, get_settable_tokeninfo_keys,
                          assign_tokengroup, unassign_tokengroup, set_tokengroups, get_one_token)
+from ..lib.token import (create_export_bundle, decrypt_export_data, encrypt_export_bundle, export_tokens,
+                         get_tokens_from_import_data, import_tokens_from_bundle)
 from ..lib.tokens.passkeytoken import PasskeyTokenClass
 from ..lib.tokens.webauthntoken import WebAuthnTokenClass
 from ..lib.policydecorators import check_admin_allowed_for_token_owner
@@ -1673,6 +1677,236 @@ def loadtokens_api(filename=None):
 
     return send_result(
         {'n_imported': len(import_tokens), 'n_not_imported': len(not_imported_serials)})
+
+
+def _param_is_true(param: dict, name: str, default: bool = False) -> bool:
+    value = get_optional(param, name)
+    if value is None:
+        return default
+    return str(value).lower() == "true"
+
+
+def _token_realm_allowed(token, allowed_realms: list[str] | None) -> bool:
+    """Apply the tokenlist policy's allowed realms to one export candidate."""
+    if allowed_realms is None:
+        return True
+    return bool(set(token.get_realms()).intersection(allowed_realms))
+
+
+def _tokens_for_export():
+    """Return the token objects selected by the export request."""
+    param = request.all_data
+    serial = get_optional(param, "serial")
+    tokentype = get_optional(param, "type")
+    resolver = get_optional(param, "resolver")
+    rollout_state = get_optional(param, "rollout_state")
+    assigned = get_optional(param, "assigned")
+    active = get_optional(param, "active")
+    if assigned:
+        assigned = str(assigned).lower() == "true"
+    if active:
+        active = str(active).lower() == "true"
+
+    user = request.User
+    if g.logged_in_user.get("role") == ROLE.ADMIN:
+        if get_optional(param, "user"):
+            user = get_user_from_param(param)
+        elif get_optional(param, "realm"):
+            user = User(login="", realm=get_optional(param, "realm"))
+
+    if serial:
+        candidates = get_tokens(serial=serial, tokentype=tokentype, user=user,
+                                resolver=resolver, rollout_state=rollout_state,
+                                assigned=assigned, active=active)
+    else:
+        candidates = []
+        for chunk in get_tokens_paginated_generator(tokentype=tokentype, user=user,
+                                                    resolver=resolver, rollout_state=rollout_state,
+                                                    assigned=assigned, active=active):
+            candidates.extend(chunk)
+
+    allowed_realms = getattr(request, "pi_allowed_realms", None)
+    return [token for token in candidates if _token_realm_allowed(token, allowed_realms)]
+
+
+def _parse_import_payload(param: dict):
+    """
+    Read the import payload from JSON, a ``data`` parameter or an uploaded file.
+
+    Supported formats are the versioned JSON bundle (default), the legacy ``pi``
+    Fernet format of ``pi-tokenjanitor`` and a plain JSON list of token entries.
+    """
+    output_format = (get_optional(param, "format") or "json").lower()
+    key = get_optional(param, "key")
+
+    uploaded = request.files.get("file")
+    if uploaded is not None:
+        raw = uploaded.read()
+    else:
+        raw = get_optional(param, "data")
+
+    if raw is not None:
+        if not isinstance(raw, (str, bytes)):
+            raise ParameterError(_("The token import data is not a string."))
+        if output_format == "pi":
+            if not key:
+                raise ParameterError(_("A key is required to decrypt a pi token export."))
+            return decrypt_export_data(raw, key)
+        try:
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8")
+            return json.loads(raw)
+        except (UnicodeDecodeError, ValueError) as error:
+            raise ParameterError(_("Could not parse the token import data as JSON: {error}").format(error=error))
+
+    json_payload = request.get_json(silent=True)
+    if json_payload is not None:
+        return json_payload
+
+    if isinstance(param.get("tokens"), list):
+        return {"tokens": param.get("tokens"), "manifest": param.get("manifest")}
+    raise ParameterError(_("No token import data was supplied."))
+
+
+@token_blueprint.route('/export', methods=['POST'])
+@admin_required
+@prepolicy(check_admin_tokenlist, request, PolicyAction.TOKENLIST)
+@event("token_export", request, g)
+@log_with(log)
+def export_tokens_api():
+    """
+    Bulk-export tokens with their key material and a per-token checksum.
+
+    Requires admin authentication and the ``tokenlist`` policy. Realm-scoped
+    admins only receive the tokens of their allowed realms.
+
+    :jsonparam serial: optional serial, wildcard or comma-separated list.
+    :jsonparam type: optional token type filter.
+    :jsonparam user: optional owner filter.
+    :jsonparam realm: optional owner realm filter.
+    :jsonparam active: optional active-state filter.
+    :jsonparam assigned: optional assignment filter.
+    :jsonparam export_user: include the owner in the export (default ``true``).
+    :jsonparam format: ``json`` (default) or ``pi`` for a Fernet-encrypted
+        legacy ``pi-tokenjanitor`` file.
+    :jsonparam key: Fernet key for ``format=pi``. If omitted, a key is
+        generated and returned next to the encrypted data.
+    :>json string format: ``privacyidea-token-export``.
+    :>json int version: bundle version.
+    :>json list tokens: exported token entries, each with
+        ``_key_material_algorithm`` and ``_key_material_checksum``.
+    :>json dict manifest: the checksums repeated per serial.
+    :status 200: the export bundle in ``result.value``.
+    """
+    param = request.all_data
+    export_user = _param_is_true(param, "export_user", default=True)
+    output_format = (get_optional(param, "format") or "json").lower()
+    if output_format not in ("json", "pi"):
+        raise ParameterError(_("Unknown export format '{output_format}'. Use json or pi.")
+                             .format(output_format=output_format))
+
+    token_objects = _tokens_for_export()
+    result = export_tokens(token_objects, export_user=export_user)
+    bundle = create_export_bundle(result.successful_tokens, failed_tokens=result.failed_tokens)
+    g.audit_object.log({"info": f"exported {len(result.successful_tokens)} tokens, "
+                                f"failed {len(result.failed_tokens)}",
+                        "success": True})
+
+    if output_format == "pi":
+        key = get_optional(param, "key")
+        generated_key = None
+        if not key:
+            from cryptography.fernet import Fernet
+            key = Fernet.generate_key().decode("ascii")
+            generated_key = key
+        encrypted = encrypt_export_bundle(bundle, key)
+        value = {"format": "pi", "data": encrypted}
+        if generated_key:
+            value["key"] = generated_key
+        return send_result(value)
+    return send_result(bundle)
+
+
+@token_blueprint.route('/import', methods=['POST'])
+@admin_required
+@log_with(log)
+@prepolicy(check_token_upload, request)
+@event("token_import", request, g)
+def import_tokens_api():
+    """
+    Bulk-import tokens from a versioned export bundle.
+
+    Before anything is written, every token entry is checked against its key
+    material checksum. An entry whose checksum is missing (unless
+    ``verify_integrity=false``) or does not match refuses the whole import,
+    and the error names the affected serials.
+
+    Requires admin authentication and the ``import`` policy in scope ADMIN.
+
+    The payload is either a JSON body, the ``data`` parameter or a file in the
+    ``file`` form field. A plain list of token dictionaries is accepted for
+    compatibility with older ``pi-tokenjanitor`` exports; checksums are
+    verified when the entries carry them.
+
+    :jsonparam tokens: list of token entries (bundle format).
+    :jsonparam manifest: optional checksum manifest of the bundle.
+    :jsonparam data: raw bundle, encrypted ``pi`` payload or JSON list.
+    :jsonparam format: ``json`` (default) or ``pi``.
+    :jsonparam key: Fernet key for ``format=pi``.
+    :jsonparam conflict: ``overwrite`` (default, update an existing serial),
+        ``skip`` (leave the existing token untouched) or ``error`` (refuse the
+        whole import when any serial exists).
+    :jsonparam verify_integrity: require a valid checksum for every entry
+        (default ``true``).
+    :jsonparam assign_to_user: restore the exported owner (default ``true``).
+    :jsonparam tokenrealms: comma-separated realms to assign to imported tokens.
+    :>json int n_imported: number of created tokens.
+    :>json int n_updated: number of updated tokens.
+    :>json int n_skipped: number of tokens skipped because they already exist.
+    :>json int n_failed: number of tokens that could not be imported.
+    :status 200: import result in ``result.value``.
+    :status 400: invalid payload or a failed key material integrity check.
+    :status 409: ``conflict=error`` and at least one token already exists.
+    """
+    param = request.all_data
+    payload = _parse_import_payload(param)
+    tokens = get_tokens_from_import_data(payload)
+    if not tokens:
+        raise ParameterError(_("The token import data does not contain any token entries."))
+
+    check_token_import_allowed(g, {entry.get("serial"): entry for entry in tokens
+                                   if isinstance(entry, dict) and entry.get("serial")},
+                               UserAttributes(role=ROLE.ADMIN,
+                                              adminuser=g.logged_in_user.get("username"),
+                                              adminrealm=g.logged_in_user.get("realm")))
+
+    conflict = get_optional(param, "conflict", default="overwrite")
+    require_integrity = _param_is_true(param, "verify_integrity", default=True)
+    assign_to_user = _param_is_true(param, "assign_to_user", default=True)
+    result = import_tokens_from_bundle(payload, assign_to_user=assign_to_user,
+                                       conflict=conflict, require_integrity=require_integrity)
+
+    tokenrealms = get_optional(param, "tokenrealms")
+    if tokenrealms:
+        realms = [realm.strip() for realm in tokenrealms.split(",") if realm.strip()]
+        for serial in result.successful_tokens + result.updated_tokens:
+            set_realms(serial, realms=realms)
+
+    value = {
+        "n_imported": len(result.successful_tokens),
+        "n_updated": len(result.updated_tokens),
+        "n_skipped": len(result.skipped_tokens),
+        "n_failed": len(result.failed_tokens),
+        "imported_tokens": result.successful_tokens,
+        "updated_tokens": result.updated_tokens,
+        "skipped_tokens": result.skipped_tokens,
+        "failed_tokens": result.failed_tokens,
+    }
+    g.audit_object.log({"info": f"imported {value['n_imported']}, updated {value['n_updated']}, "
+                                f"skipped {value['n_skipped']}, failed {value['n_failed']}",
+                        "serial": ", ".join(result.successful_tokens + result.updated_tokens),
+                        "success": not result.failed_tokens})
+    return send_result(value)
 
 
 _copy_endpoint_deprecation_warned = set()

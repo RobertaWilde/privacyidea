@@ -53,7 +53,7 @@ import click
 from cryptography.fernet import Fernet
 from flask.cli import AppGroup
 
-from privacyidea.lib.token import import_token, import_tokens
+from privacyidea.lib.token import import_token, import_tokens_from_bundle
 
 importtokens_cli = AppGroup("import", help="Import tokens from different sources.")
 
@@ -158,11 +158,15 @@ def import_token_from_privacyidea(ctx, file, key, keyfile, user):
         ctx.exit(1)
 
     try:
-        ret = import_tokens(token_list, assign_to_user=user)
+        # Verify the key material checksums of a versioned export. Older exports
+        # without checksums stay importable, the checksum is simply not checked.
+        ret = import_tokens_from_bundle(token_list, assign_to_user=user, require_integrity=False)
         if ret.successful_tokens:
             click.echo(f"{len(ret.successful_tokens)} tokens imported successfully.")
         if ret.updated_tokens:
             click.echo(f"{len(ret.updated_tokens)} tokens updated.")
+        if ret.skipped_tokens:
+            click.echo(f"{len(ret.skipped_tokens)} tokens skipped because they already exist.")
         if ret.failed_tokens:
             click.echo(f"{len(ret.failed_tokens)} tokens failed to import.")
             click.echo("Check the logfile for the cause of failure.")

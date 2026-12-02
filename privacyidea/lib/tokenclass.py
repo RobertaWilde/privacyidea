@@ -2513,6 +2513,25 @@ class TokenClass:
         self.token.otplen = int(token_information.setdefault("otplen", 6))
         self.token.description = token_information.setdefault("description", '')
         self.token.pin_hash = token_information.setdefault("_hashed_pin", None)
+        # Token state that is part of an export. It is applied only when the
+        # import entry carries the field, so CSV and other partial imports keep
+        # their previous defaults.
+        if "count" in token_information:
+            self.token.count = int(token_information.get("count") or 0)
+        if "failcount" in token_information:
+            self.token.failcount = int(token_information.get("failcount") or 0)
+        if "maxfail" in token_information:
+            self.token.maxfail = int(token_information.get("maxfail") or 0)
+        if "window" in token_information:
+            self.token.count_window = int(token_information.get("window") or 0)
+        if "active" in token_information:
+            self.token.active = bool(token_information.get("active"))
+        if "revoked" in token_information:
+            self.token.revoked = bool(token_information.get("revoked"))
+        if "locked" in token_information:
+            self.token.locked = bool(token_information.get("locked"))
+        if "rollout_state" in token_information:
+            self.token.rollout_state = token_information.get("rollout_state")
         self.add_tokeninfo_dict(token_information.setdefault("info_list", {}))
         self.write_tokeninfo("import_date", datetime.now(UTC).isoformat(timespec="seconds"))
         self.save()

@@ -1,0 +1,17 @@
+{
+  "root": "/home/dev/feedback/uid65630",
+  "B": "/home/dev/feedback/uid65630",
+  "sha": "bd7b4facf4f35b383d08f60877151b381a0d3e74",
+  "wslDistro": "Ubuntu-26.04",
+  "source": {
+    "owner": "privacyidea",
+    "repo": "privacyidea",
+    "sha": "bd7b4facf4f35b383d08f60877151b381a0d3e74"
+  },
+  "fork": {
+    "owner": "RobertaWilde",
+    "repo": "privacyidea",
+    "cloneUrl": "https://github.com/RobertaWilde/privacyidea.git"
+  },
+  "at": "2026-12-02T23:21:26.518Z"
+}
